@@ -11,7 +11,9 @@ Azure 請求書ダウンロードスクリプト (Windows / ローカル実行�
     2. 無ければブラウザが開くので Azure アカウントでログイン(トークンはPCにキャッシュされ次回以降は不要)
 """
 import argparse
+import base64
 import calendar
+import json
 import datetime as dt
 import sys
 import time
@@ -31,11 +33,13 @@ OUT_DIR = Path(__file__).parent / "downloads" / "azure"
 
 
 class Arm:
-    def __init__(self):
+    def __init__(self, tenant=None):
+        kw = {"tenant_id": tenant} if tenant else {}
         cred = ChainedTokenCredential(
-            AzureCliCredential(),
+            AzureCliCredential(**kw),
             InteractiveBrowserCredential(
-                cache_persistence_options=TokenCachePersistenceOptions(name="invoice-app")
+                cache_persistence_options=TokenCachePersistenceOptions(name="invoice-app"),
+                **kw,
             ),
         )
         self._cred = cred
@@ -78,6 +82,23 @@ class Arm:
             if r.status_code not in (200, 202):
                 r.raise_for_status()
         raise TimeoutError("ダウンロードURLの生成がタイムアウトしました")
+
+
+def show_identity(arm: Arm):
+    """ログイン中のユーザー・テナント・見えるサブスクリプションを表示(診断用)"""
+    arm._headers()
+    payload = arm._token.token.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    print(f"[ログイン] ユーザー={claims.get('upn') or claims.get('unique_name') or claims.get('email')}"
+          f"  テナント={claims.get('tid')}")
+    tenants = arm.get_all("/tenants", **{"api-version": "2022-12-01"})
+    print(f"[参加テナント] {len(tenants)}件")
+    for t in tenants:
+        print(f"  - {t.get('displayName')}  id={t.get('tenantId')}")
+    subs = arm.get_all("/subscriptions", **{"api-version": "2022-12-01"})
+    print(f"[このテナントで見えるサブスクリプション] {len(subs)}件")
+    for sub in subs:
+        print(f"  - {sub.get('displayName')}  id={sub['subscriptionId']}  状態={sub.get('state')}")
 
 
 def month_range(ym: str | None):
@@ -135,11 +156,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--month", help="対象の請求書発行月 YYYY-MM (省略時は先月)")
     ap.add_argument("--list", action="store_true", help="一覧表示のみ")
+    ap.add_argument("--tenant", help="ログインするテナントID(会社のテナントを明示する場合)")
     args = ap.parse_args()
 
     start, end = month_range(args.month)
     print(f"対象期間(請求書発行日): {start} ～ {end}")
-    arm = Arm()
+    arm = Arm(args.tenant)
+    show_identity(arm)
     invoices = collect_invoices(arm, start, end)
     if not invoices:
         print("該当する請求書はありませんでした。--month で月を変えて試してください。")
