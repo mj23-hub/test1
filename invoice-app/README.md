@@ -10,7 +10,7 @@
 ## 実行
 ```
 python azure_invoice.py --list          # まず一覧だけ確認
-python azure_invoice.py --month 2026-10 # 2026年10月発行分をダウンロード
+python azure_invoice.py --month 2026-10 # 2026年10月利用分(11月発行)をダウンロード
 ```
 - 初回はブラウザが開くので Azure にログイン（以降はキャッシュされます）
 - PDF は `downloads\azure\` に保存されます
