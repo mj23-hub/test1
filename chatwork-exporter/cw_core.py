@@ -130,6 +130,7 @@ class BrowserCollector:
         self.contacts = {}   # aid -> 名前
         self.room_dat = {}   # rid -> 通信で得たルーム情報
         self.myid = None
+        self.access_token = None
         self.current_room = None
         self.buffers = {}    # rid -> {chat_id: item}
         self.pw = self.ctx = self.page = None
@@ -204,6 +205,8 @@ class BrowserCollector:
                 continue
             if not self.myid and qs.get("myid"):
                 self.myid = qs["myid"][0]
+            if qs.get("_t"):
+                self.access_token = qs["_t"][0]
             rid = (qs.get("room_id") or [None])[0]
             if rid is None and self.current_room is not None:
                 rid = self.current_room
@@ -286,6 +289,39 @@ class BrowserCollector:
         self.log(f"チャット {len(rooms)} 件を見つけました"
                  f"（通信から {len(self.room_dat)} 件 / 画面から {len(dom)} 件）。")
         return sorted(rooms.values(), key=lambda r: (r["type"] != "マイチャット", r["name"]))
+
+    # ---------- 添付ファイル ----------
+    def download_file(self, file_id):
+        """ログイン中のブラウザの Cookie を使って添付ファイルを取得する。(bytes, ファイル名) を返す"""
+        urls = [f"{self.base_url}gateway/download_file.php?bin=1&file_id={file_id}"]
+        if self.access_token:
+            urls.append(urls[0] + "&" + urllib.parse.urlencode(
+                {"myid": self.myid or "", "_t": self.access_token}))
+        last = ""
+        for url in urls:
+            try:
+                res = self.ctx.request.get(url, timeout=300000)
+            except Exception as e:
+                last = str(e).splitlines()[0]
+                continue
+            ctype = (res.headers.get("content-type") or "").lower()
+            if not res.ok:
+                last = f"HTTP {res.status}"
+                continue
+            if "text/html" in ctype or "application/json" in ctype:
+                last = "ファイルではない応答（削除済み・権限なし・ログイン切れの可能性）"
+                continue
+            fname = None
+            cd = res.headers.get("content-disposition") or ""
+            m = re.search(r"filename\*=UTF-8''([^;]+)", cd, re.I)
+            if m:
+                fname = urllib.parse.unquote(m.group(1).strip('"'))
+            else:
+                m = re.search(r'filename="?([^";]+)"?', cd, re.I)
+                if m:
+                    fname = m.group(1)
+            return res.body(), fname
+        raise RuntimeError(last or "ダウンロードできませんでした")
 
     # ---------- 過去ログ ----------
     def collect_room(self, room_id, idle_rounds=5, max_rounds=5000, on_progress=None):
@@ -410,18 +446,26 @@ def write_excel(path, rooms_data, log=print):
     for room in rooms_data:
         sheet_name = safe_sheet_name(room["name"], used)
         ws = wb.create_sheet(sheet_name)
-        ws.append(["日時", "送信者", "本文", "メッセージID"])
+        ws.append(["日時", "送信者", "本文", "メッセージID", "添付ファイル"])
         for c in ws[1]:
             c.font = bold
             c.fill = head_fill
         msgs = sorted(room["messages"], key=lambda m: (m["time"], int(m["id"]) if m["id"].isdigit() else 0))
         for m in msgs:
             dt = datetime.fromtimestamp(m["time"]) if m["time"] else None
-            ws.append([dt, sanitize(m["name"]), sanitize(m["body"]), sanitize(m["id"])])
+            files = m.get("files") or []
+            ftext = "\n".join(n + ("" if p else "（取得失敗）") for n, p in files)
+            ws.append([dt, sanitize(m["name"]), sanitize(m["body"]), sanitize(m["id"]), sanitize(ftext) or None])
+            link = next((p for n, p in files if p), None)
+            if link:
+                c = ws.cell(row=ws.max_row, column=5)
+                c.hyperlink = link
+                c.font = Font(color="0563C1", underline="single")
         ws.column_dimensions["A"].width = 18
         ws.column_dimensions["B"].width = 18
         ws.column_dimensions["C"].width = 90
         ws.column_dimensions["D"].width = 14
+        ws.column_dimensions["E"].width = 30
         wrap = Alignment(wrap_text=True, vertical="top")
         top = Alignment(vertical="top")
         for row in ws.iter_rows(min_row=2):
@@ -430,8 +474,9 @@ def write_excel(path, rooms_data, log=print):
             row[1].alignment = top
             row[2].alignment = wrap
             row[3].alignment = top
+            row[4].alignment = wrap
         ws.freeze_panes = "A2"
-        ws.auto_filter.ref = f"A1:D{max(1, ws.max_row)}"
+        ws.auto_filter.ref = f"A1:E{max(1, ws.max_row)}"
 
         first = datetime.fromtimestamp(msgs[0]["time"]) if msgs and msgs[0]["time"] else None
         last = datetime.fromtimestamp(msgs[-1]["time"]) if msgs and msgs[-1]["time"] else None
@@ -450,11 +495,103 @@ def write_excel(path, rooms_data, log=print):
 
 
 # ----------------------------------------------------------------------------
+# 添付ファイルの保存
+# ----------------------------------------------------------------------------
+FILE_TAG = re.compile(r"\[download:(\d+)\](.*?)\[/download\]", re.S)
+SIZE_SUFFIX = re.compile(r"\s*\(\s*[\d.,]+\s*[KMGT]?i?B\s*\)\s*$", re.I)
+_WIN_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+
+
+def safe_filename(name, maxlen=80):
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", (name or "").strip()).rstrip(". ") or "無題"
+    if name.split(".")[0].upper() in _WIN_RESERVED:
+        name = "_" + name
+    if len(name) > maxlen:
+        root, ext = os.path.splitext(name)
+        ext = ext[:15]
+        name = root[:maxlen - len(ext)] + ext
+    return name
+
+
+def save_attachments(collector, room, messages, base_dir, used_dirs, log, stop_event=None):
+    """メッセージ内の [download:ID] を取得し、base_dir/チャット名/ に保存する。
+    各メッセージに "files": [(表示名, 相対パス or None)] を付ける。"""
+    ordered = sorted(messages, key=lambda m: (m["time"], int(m["id"]) if m["id"].isdigit() else 0))
+    refs = [(m, fid, SIZE_SUFFIX.sub("", fname).strip())
+            for m in ordered for fid, fname in FILE_TAG.findall(m["body"])]
+    if not refs:
+        return 0, 0
+    dname = safe_filename(room["name"], 50)
+    cand, n = dname, 2
+    while cand.lower() in used_dirs:
+        cand = f"{dname}({n})"
+        n += 1
+    used_dirs.add(cand.lower())
+    room_dir = os.path.join(base_dir, cand)
+    os.makedirs(room_dir, exist_ok=True)
+
+    # 再実行時に取得済みのファイルを飛ばすための記録
+    manifest_path = os.path.join(room_dir, ".downloaded.json")
+    try:
+        with open(manifest_path, encoding="utf-8") as f:
+            manifest = json.load(f)
+    except Exception:
+        manifest = {}
+    taken = {v.lower() for v in manifest.values()}
+
+    ok = ng = 0
+    log(f"    添付ファイル {len(refs)} 件をダウンロードします")
+    for k, (m, fid, fname) in enumerate(refs, 1):
+        if stop_event is not None and stop_event.is_set():
+            raise StopRequested()
+        rel_dir = os.path.basename(base_dir) + "/" + cand
+        saved = manifest.get(fid)
+        if saved and os.path.exists(os.path.join(room_dir, saved)):
+            m.setdefault("files", []).append((fname, f"{rel_dir}/{saved}"))
+            ok += 1
+            continue
+        try:
+            data, server_name = collector.download_file(fid)
+            prefix = datetime.fromtimestamp(m["time"]).strftime("%Y%m%d_") if m["time"] else ""
+            base = safe_filename(prefix + (fname or server_name or f"file_{fid}"))
+            root, ext = os.path.splitext(base)
+            final, n = base, 2
+            while final.lower() in taken or os.path.exists(os.path.join(room_dir, final)):
+                final = f"{root} ({n}){ext}"
+                n += 1
+            with open(os.path.join(room_dir, final), "wb") as f:
+                f.write(data)
+            taken.add(final.lower())
+            manifest[fid] = final
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump(manifest, f, ensure_ascii=False)
+            m.setdefault("files", []).append((fname, f"{rel_dir}/{final}"))
+            ok += 1
+        except StopRequested:
+            raise
+        except Exception as e:
+            m.setdefault("files", []).append((fname, None))
+            log(f"    ⚠ {fname}: {e}")
+            ng += 1
+        if k % 10 == 0:
+            log(f"    …添付ファイル {k}/{len(refs)}")
+    log(f"    添付ファイル: 保存 {ok} 件" + (f" / 失敗 {ng} 件" if ng else ""))
+    return ok, ng
+
+
+# ----------------------------------------------------------------------------
 # 全体の流れ（ログイン済みの BrowserCollector を使う）
 # ----------------------------------------------------------------------------
-def export(collector, rooms, out_path, clean=True, log=print, progress=None, stop_event=None):
+def attachments_dir_for(out_path):
+    return os.path.splitext(out_path)[0] + "_添付ファイル"
+
+
+def export(collector, rooms, out_path, clean=True, log=print, progress=None, stop_event=None,
+           attachments=False):
     """rooms: [{"room_id", "name"}]"""
     results = []
+    base_dir = attachments_dir_for(out_path)
+    used_dirs = set()
     try:
         total = len(rooms)
         for i, room in enumerate(rooms, 1):
@@ -465,12 +602,22 @@ def export(collector, rooms, out_path, clean=True, log=print, progress=None, sto
             got = collector.collect_room(rid, on_progress=lambda n: log(f"    …{n} 件読み込み中"))
             names = collector.contacts
             note = "" if got else "取得できませんでした（0件）"
+            log(f"    → {len(got)} 件" + ("" if got else "  ⚠ 取得できませんでした"))
+            if attachments and got:
+                try:
+                    ok, ng = save_attachments(collector, room, got, base_dir, used_dirs, log, stop_event)
+                    if ng:
+                        note = (note + " " if note else "") + f"添付ファイル {ng} 件取得失敗"
+                except StopRequested:
+                    raise
+                except Exception as e:
+                    log(f"    ⚠ 添付ファイルの保存に失敗: {e}")
+                    note = (note + " " if note else "") + "添付ファイル保存エラー"
             out = []
             for m in got:
                 name = names.get(m["aid"], "") or (f"ID:{m['aid']}" if m["aid"] else "")
                 body = clean_body(m["body"], names) if clean else m["body"]
                 out.append({**m, "name": name, "body": body})
-            log(f"    → {len(out)} 件" + ("" if got else "  ⚠ 取得できませんでした"))
             results.append({"room_id": rid, "name": room["name"], "messages": out, "note": note})
             if progress:
                 progress(i, total)

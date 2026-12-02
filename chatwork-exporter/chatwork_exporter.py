@@ -79,6 +79,9 @@ class App(tk.Tk):
         f3.pack(fill="x", **pad)
         ttk.Label(f3, text="ログインしたブラウザで、各チャットの過去ログを自動で最後まで遡って取得します（件数が多いと時間がかかります）。",
                   wraplength=820, foreground="#555").pack(anchor="w", padx=6, pady=(4, 0))
+        self.attach_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f3, text="添付ファイルもダウンロードする（Excel と同じ場所の「○○_添付ファイル」フォルダに、チャットごとに保存）",
+                        variable=self.attach_var).pack(anchor="w", padx=6)
         self.clean_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(f3, text="[To:] [info] などのタグを読みやすく整形する", variable=self.clean_var).pack(anchor="w", padx=6)
         of = ttk.Frame(f3)
@@ -277,9 +280,10 @@ class App(tk.Tk):
         self.pb.configure(maximum=len(targets), value=0)
         self._ensure_worker()
         clean = self.clean_var.get()
+        attach = self.attach_var.get()
 
         def job(collector):
-            res = cw_core.export(collector, targets, out, clean=clean, log=self.log,
+            res = cw_core.export(collector, targets, out, clean=clean, log=self.log, attachments=attach,
                                  stop_event=self.stop_event,
                                  progress=lambda i, t: self.q.put(("progress", (i, t))))
             self.q.put(("done", out if res else None))
