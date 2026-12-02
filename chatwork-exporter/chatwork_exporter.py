@@ -31,10 +31,18 @@ class App(tk.Tk):
 
         f1 = ttk.LabelFrame(self, text="① ログイン")
         f1.pack(fill="x", **pad)
-        self.btn_rooms = ttk.Button(f1, text="Edge を開いてログイン → チャット一覧を取得", command=self.load_rooms)
-        self.btn_rooms.pack(side="left", padx=6, pady=6)
-        ttk.Label(f1, text="開いた Edge でチャットワークにログインしてください（2回目からは自動）。",
-                  foreground="#555").pack(side="left", padx=6)
+        bf = ttk.Frame(f1)
+        bf.pack(fill="x", padx=6, pady=(4, 0))
+        ttk.Label(bf, text="使うブラウザ:").pack(side="left")
+        self.browser_var = tk.StringVar(value="chrome")
+        for ch, label in cw_core.BROWSERS.items():
+            ttk.Radiobutton(bf, text=label, variable=self.browser_var, value=ch).pack(side="left", padx=6)
+        lf = ttk.Frame(f1)
+        lf.pack(fill="x", padx=6, pady=4)
+        self.btn_rooms = ttk.Button(lf, text="ブラウザを開いてログイン → チャット一覧を取得", command=self.load_rooms)
+        self.btn_rooms.pack(side="left")
+        ttk.Label(lf, text="開いたブラウザでチャットワークにログインしてください（2回目からは自動）。",
+                  foreground="#555").pack(side="left", padx=8)
 
         f2 = ttk.LabelFrame(self, text="② 出力するチャットを選択（行をクリックで ☑/☐ 切替）")
         f2.pack(fill="both", expand=True, **pad)
@@ -69,7 +77,7 @@ class App(tk.Tk):
 
         f3 = ttk.LabelFrame(self, text="③ 出力先")
         f3.pack(fill="x", **pad)
-        ttk.Label(f3, text="開始すると Edge が開きます。ログイン後、各チャットの過去ログを自動で最後まで遡って取得します（件数が多いと時間がかかります）。",
+        ttk.Label(f3, text="ログインしたブラウザで、各チャットの過去ログを自動で最後まで遡って取得します（件数が多いと時間がかかります）。",
                   wraplength=820, foreground="#555").pack(anchor="w", padx=6, pady=(4, 0))
         self.clean_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(f3, text="[To:] [info] などのタグを読みやすく整形する", variable=self.clean_var).pack(anchor="w", padx=6)
@@ -198,7 +206,7 @@ class App(tk.Tk):
         self.btn_rooms.configure(state="disabled" if busy else "normal")
         self.btn_stop.configure(state="normal" if busy else "disabled")
 
-    # Playwright は起動したスレッドからしか操作できないため、Edge 専用スレッドに仕事を渡す
+    # Playwright は起動したスレッドからしか操作できないため、ブラウザ専用スレッドに仕事を渡す
     def _ensure_worker(self):
         if self.worker is None or not self.worker.is_alive():
             self.jobs = queue.Queue()
@@ -211,12 +219,14 @@ class App(tk.Tk):
             job = self.jobs.get()
             if job is None:
                 break
+            job, channel = job
             try:
-                if collector is None or not collector.is_alive():
-                    if collector is not None:
-                        collector.close()
-                    collector = cw_core.BrowserCollector(log=self.log, stop_event=self.stop_event)
-                    self.log("Edge を起動しています…")
+                if collector is not None and (not collector.is_alive() or collector.channel != channel):
+                    collector.close()
+                    collector = None
+                if collector is None:
+                    collector = cw_core.BrowserCollector(log=self.log, stop_event=self.stop_event, channel=channel)
+                    self.log(f"{cw_core.BROWSERS[channel]} を起動しています…")
                     collector.start()
                 if not getattr(collector, "logged_in", False):
                     collector.wait_login()
@@ -246,7 +256,7 @@ class App(tk.Tk):
                 self.q.put(("error", "チャット一覧が見つかりませんでした。\n"
                                      "チャットの URL（…#!rid数字）の数字を「ルームID/URLで追加」に入れれば個別に取得できます。"))
 
-        self.jobs.put(job)
+        self.jobs.put((job, self.browser_var.get()))
 
     def start(self):
         targets = [{"room_id": str(r["room_id"]), "name": r["name"]}
@@ -260,7 +270,7 @@ class App(tk.Tk):
             return
         if not messagebox.askokcancel(APP_NAME,
                 f"{len(targets)} 件のチャットを取得します。\n\n"
-                "取得中は Edge を操作したり閉じたりしないでください。"):
+                "取得中はブラウザを操作したり閉じたりしないでください。"):
             return
         self.stop_event.clear()
         self._set_busy(True)
@@ -274,7 +284,7 @@ class App(tk.Tk):
                                  progress=lambda i, t: self.q.put(("progress", (i, t))))
             self.q.put(("done", out if res else None))
 
-        self.jobs.put(job)
+        self.jobs.put((job, self.browser_var.get()))
 
     def stop(self):
         self.stop_event.set()
@@ -289,18 +299,19 @@ class App(tk.Tk):
 
 
 def selftest(out_dir):
-    """配布用 exe の動作確認（Edge 起動・Excel 出力）。結果を selftest.txt に書く。"""
+    """配布用 exe の動作確認（Chrome / Edge 起動・Excel 出力）。結果を selftest.txt に書く。"""
     import traceback
     from playwright.sync_api import sync_playwright
     report = os.path.join(out_dir, "selftest.txt")
     try:
-        prof = os.path.join(out_dir, "selftest-profile")
         with sync_playwright() as pw:
-            ctx = cw_core.launch_browser(pw, prof, headless=True)
-            page = ctx.new_page()
-            page.set_content("<p id=x>ok</p>")
-            assert page.inner_text("#x") == "ok"
-            ctx.close()
+            for ch in cw_core.BROWSERS:
+                prof = os.path.join(out_dir, f"selftest-{ch}")
+                ctx = pw.chromium.launch_persistent_context(prof, channel=ch, headless=True)
+                page = ctx.new_page()
+                page.set_content("<p id=x>ok</p>")
+                assert page.inner_text("#x") == "ok", ch
+                ctx.close()
         cw_core.write_excel(os.path.join(out_dir, "selftest.xlsx"),
                             [{"room_id": "1", "name": "テスト", "messages": [
                                 {"id": "1", "time": 1764660000, "aid": "1", "name": "太郎", "body": "こんにちは"}]}],

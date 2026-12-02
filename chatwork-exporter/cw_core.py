@@ -12,7 +12,7 @@ class StopRequested(Exception):
 
 
 # ----------------------------------------------------------------------------
-# ブラウザ（Microsoft Edge を Playwright で操作）
+# ブラウザ（Google Chrome / Microsoft Edge を Playwright で操作）
 # API トークンは使わず、ログイン済みの画面が行う通信内容を読み取る
 # ----------------------------------------------------------------------------
 SCROLL_JS = r"""
@@ -80,22 +80,32 @@ ROOMLIST_JS = r"""
 """
 
 
-def default_profile_dir():
+BROWSERS = {"chrome": "Google Chrome", "msedge": "Microsoft Edge"}
+
+
+def default_profile_dir(channel="chrome"):
     base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    return os.path.join(base, "ChatworkExporter", "edge-profile")
+    name = "edge-profile" if channel == "msedge" else "chrome-profile"
+    return os.path.join(base, "ChatworkExporter", name)
 
 
-def launch_browser(pw, profile_dir, headless=False):
-    """PC に入っている Edge（なければ Chrome）を起動する"""
+def launch_browser(pw, profile_dir, channel="chrome", headless=False, log=None):
+    """PC に入っている Chrome / Edge を起動する。指定のものが無ければもう一方を試す。"""
     errors = []
-    for channel in ("msedge", "chrome"):
+    order = [channel] + [c for c in BROWSERS if c != channel]
+    for ch in order:
         try:
-            return pw.chromium.launch_persistent_context(
-                profile_dir, channel=channel, headless=headless, no_viewport=True)
+            ctx = pw.chromium.launch_persistent_context(
+                profile_dir if ch == channel else default_profile_dir(ch),
+                channel=ch, headless=headless, no_viewport=True)
+            if ch != channel and log:
+                log(f"{BROWSERS[channel]} を起動できなかったため、{BROWSERS[ch]} を使います。")
+            return ctx
         except Exception as e:
-            errors.append(f"{channel}: {str(e).splitlines()[0]}")
-    raise RuntimeError("Microsoft Edge を起動できませんでした。\n"
-                       "Edge が開いたまま固まっている場合は閉じてから再実行してください。\n\n" + "\n".join(errors))
+            errors.append(f"{BROWSERS[ch]}: {str(e).splitlines()[0]}")
+    raise RuntimeError(f"{BROWSERS[channel]} を起動できませんでした。\n"
+                       "このツールが前に開いたブラウザ画面が残っている場合は閉じてから再実行してください。\n\n"
+                       + "\n".join(errors))
 
 
 def _first(d, *keys):
@@ -107,12 +117,14 @@ def _first(d, *keys):
 
 
 class BrowserCollector:
-    """Edge でチャットワークを開き、通信内容からチャット一覧・メンバー名・過去ログを集める。"""
+    """Chrome / Edge でチャットワークを開き、通信内容からチャット一覧・メンバー名・過去ログを集める。"""
 
-    def __init__(self, log=print, stop_event=None, profile_dir=None, base_url="https://www.chatwork.com/"):
+    def __init__(self, log=print, stop_event=None, profile_dir=None, base_url="https://www.chatwork.com/",
+                 channel="chrome"):
         self.log = log
         self.stop_event = stop_event
-        self.profile_dir = profile_dir or default_profile_dir()
+        self.channel = channel
+        self.profile_dir = profile_dir or default_profile_dir(channel)
         self.base_url = base_url
         self._pending = []
         self.contacts = {}   # aid -> 名前
@@ -131,7 +143,7 @@ class BrowserCollector:
         from playwright.sync_api import sync_playwright
         os.makedirs(self.profile_dir, exist_ok=True)
         self.pw = sync_playwright().start()
-        self.ctx = launch_browser(self.pw, self.profile_dir)
+        self.ctx = launch_browser(self.pw, self.profile_dir, self.channel, log=self.log)
         self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
         self.page.on("response", self._on_response)
         self.page.goto(self.base_url)
@@ -151,12 +163,12 @@ class BrowserCollector:
         self.pw = self.ctx = self.page = None
 
     def wait_login(self, timeout=900):
-        self.log("Edge でチャットワークにログインしてください（ログイン済みなら自動で進みます）")
+        self.log("ブラウザでチャットワークにログインしてください（ログイン済みなら自動で進みます）")
         end = time.time() + timeout
         while time.time() < end:
             self._check_stop()
             if not self.is_alive():
-                raise RuntimeError("Edge が閉じられました。")
+                raise RuntimeError("ブラウザが閉じられました。")
             try:
                 url = self.page.url
                 if url.startswith(self.base_url) and "#!rid" in url:
@@ -288,7 +300,7 @@ class BrowserCollector:
         for i in range(max_rounds):
             self._check_stop()
             if not self.is_alive():
-                raise RuntimeError("Edge が閉じられました。")
+                raise RuntimeError("ブラウザが閉じられました。")
             try:
                 height = self.page.evaluate(SCROLL_JS)
             except Exception:
