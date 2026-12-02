@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block content %}
+<form method="post" autocomplete="off">
+<div class="panel">
+  <h2>請求書を取得するサービス</h2>
+  {% for s in services %}{% set c = settings.services[s.id] %}
+  <div class="svc">
+    <div class="svc-head">
+      <h3>{{ s.name }} {% if not s.supported %}<span class="tag st-未対応">自動取得は未対応</span>{% endif %}</h3>
+      <label style="font-weight:normal"><input type="checkbox" name="{{ s.id }}_enabled" {{ 'checked' if c.enabled }}> 実行対象にする</label>
+    </div>
+    <div class="row3">
+      <div class="field"><label>ログインURL</label><input type="url" name="{{ s.id }}_url" value="{{ c.url }}"></div>
+      <div class="field"><label>申請タイトルに入れる名前</label><input type="text" name="{{ s.id }}_title" value="{{ c.title }}"></div>
+      {% if s.id == 'azure' %}
+      <div class="field"><label>テナントID</label><input type="text" name="azure_tenant" value="{{ c.tenant }}" placeholder="xxxxxxxx-xxxx-…">
+        <div class="hint">ポータルの「テナントのプロパティ」で確認</div></div>
+      {% else %}<div></div>{% endif %}
+    </div>
+    {% if s.id == 'azure' %}
+      <div class="hint">Azure は実行時にブラウザでログインします（ID・パスワードの登録は不要）。</div>
+    {% else %}
+    <div class="row2">
+      <div class="field"><label>ログインID / メールアドレス</label><input type="text" name="{{ s.id }}_login_id" value="{{ c.login_id }}"></div>
+      <div class="field"><label>パスワード
+          {% if has_pw[s.id] %}<span class="pw-state">● 保存済み</span>{% else %}<span class="pw-state none">未登録</span>{% endif %}</label>
+        <input type="password" name="{{ s.id }}_password" placeholder="{{ '変更する場合のみ入力' if has_pw[s.id] else '' }}" autocomplete="new-password">
+        {% if has_pw[s.id] %}<label style="font-weight:normal;font-size:12px"><input type="checkbox" name="{{ s.id }}_clear_password"> 保存済みパスワードを削除</label>{% endif %}
+      </div>
+    </div>
+    {% endif %}
+  </div>
+  {% endfor %}
+</div>
+
+<div class="panel">
+  <h2>BtoBプラットフォーム</h2>
+  <div class="row3">
+    <div class="field"><label>ログインURL</label><input type="url" name="btob_url" value="{{ settings.btob.url }}"></div>
+    <div class="field"><label>ログインID</label><input type="text" name="btob_login_id" value="{{ settings.btob.login_id }}"></div>
+    <div class="field"><label>パスワード
+        {% if has_pw['btob'] %}<span class="pw-state">● 保存済み</span>{% else %}<span class="pw-state none">未登録</span>{% endif %}</label>
+      <input type="password" name="btob_password" placeholder="{{ '変更する場合のみ入力' if has_pw['btob'] else '' }}" autocomplete="new-password">
+      {% if has_pw['btob'] %}<label style="font-weight:normal;font-size:12px"><input type="checkbox" name="btob_clear_password"> 保存済みパスワードを削除</label>{% endif %}
+    </div>
+  </div>
+  <div class="field">
+    <label>申請タイトルの形式</label>
+    <input type="text" name="btob_title_format" value="{{ settings.btob.title_format }}">
+    <div class="hint">{name}=サービス名、{year}=年、{month}=月。現在の例：{{ sample }}</div>
+  </div>
+</div>
+
+<p class="hint">パスワードは Windows の資格情報マネージャーに保存され、ファイルには書き込まれません。</p>
+<button class="btn primary">保存する</button>
+</form>
+{% endblock %}

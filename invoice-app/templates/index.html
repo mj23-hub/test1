@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="grid2">
+  <div class="panel">
+    <h2>請求書の取得と申請</h2>
+    <div class="field">
+      <label for="month">対象の利用月</label>
+      <input type="month" id="month" value="{{ default_month }}">
+      <div class="hint">例: 2026年10月利用分 → 11月発行の請求書を取得</div>
+    </div>
+    <div class="field checks">
+      <label style="font-weight:600;border:0">対象サービス</label>
+      {% for s in services %}
+      <label>
+        <input type="checkbox" name="svc" value="{{ s.id }}" {{ 'checked' if settings.services[s.id].enabled }}>
+        {{ s.name }}
+        {% if not s.supported %}<span class="tag st-未対応">未対応</span>{% endif %}
+      </label>
+      {% endfor %}
+    </div>
+    <button class="btn primary" id="run">実行する</button>
+    <button class="btn" id="folder" title="ダウンロードしたPDFの保存先を開きます">保存フォルダを開く</button>
+    <div id="err" class="hint" style="color:var(--ng)"></div>
+  </div>
+
+  <div class="panel">
+    <h2>進捗 <span id="jobinfo" class="hint" style="font-weight:normal"></span></h2>
+    <ul class="steps" id="steps"><li class="empty" style="justify-content:center">まだ実行していません</li></ul>
+    <div class="log" id="log"></div>
+  </div>
+</div>
+{% endblock %}
+
+{% block script %}
+<script>
+const $ = (s) => document.querySelector(s);
+let timer = null;
+
+function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+async function poll() {
+  const job = await (await fetch('/api/job')).json();
+  if (!job) return;
+  $('#jobinfo').textContent = `${job.month} 利用分 ／ 開始 ${job.started_at}` +
+    (job.finished_at ? ` ／ 終了 ${job.finished_at}` : ' ／ 実行中…');
+  $('#steps').innerHTML = job.steps.map(s =>
+    `<li><span class="tag st-${esc(s.status)}">${esc(s.status)}</span>
+         <span class="label">${esc(s.label)}</span><span class="detail">${esc(s.detail)}</span></li>`).join('');
+  const log = $('#log');
+  const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 5;
+  log.textContent = job.logs.join('\n');
+  if (atBottom) log.scrollTop = log.scrollHeight;
+  $('#run').disabled = job.running;
+  if (!job.running && timer) { clearInterval(timer); timer = null; }
+  if (job.running && !timer) timer = setInterval(poll, 1000);
+}
+
+$('#run').onclick = async () => {
+  $('#err').textContent = '';
+  const services = [...document.querySelectorAll('input[name=svc]:checked')].map(e => e.value);
+  const r = await fetch('/api/run', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({month: $('#month').value, services})});
+  if (!r.ok) { $('#err').textContent = (await r.json()).error; return; }
+  $('#log').textContent = '';
+  poll();
+  if (!timer) timer = setInterval(poll, 1000);
+};
+$('#folder').onclick = () => fetch('/api/open-folder', {method: 'POST'});
+poll();
+</script>
+{% endblock %}

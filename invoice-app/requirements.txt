@@ -1,2 +1,4 @@
 azure-identity>=1.17
 requests>=2.31
+flask>=3.0
+keyring>=25.0

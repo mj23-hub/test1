@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="panel">
+  <h2>履歴</h2>
+  <form class="toolbar" method="get">
+    <div class="field"><label for="m">利用月で絞り込み</label><input type="month" id="m" name="month" value="{{ month }}"></div>
+    <button class="btn">表示</button>
+    <a class="btn" href="{{ url_for('history_page') }}">すべて</a>
+  </form>
+  {% if rows %}
+  <table>
+    <thead><tr>
+      <th>利用月</th><th>サービス</th><th>取得</th><th>請求書ID</th><th style="text-align:right">金額</th>
+      <th>申請タイトル</th><th>BtoB申請</th><th>実行日時</th><th></th>
+    </tr></thead>
+    <tbody>
+    {% for r in rows %}
+      <tr data-id="{{ r.id }}">
+        <td>{{ r.month }}</td>
+        <td>{{ service_names.get(r.service, r.service) }}</td>
+        <td><span class="tag st-{{ r.fetch_status }}" title="{{ r.message or '' }}">{{ r.fetch_status }}</span></td>
+        <td>{{ r.invoice_id or '' }}</td>
+        <td class="num">{% if r.amount is not none %}{{ '{:,.0f}'.format(r.amount) }} {{ r.currency }}{% endif %}</td>
+        <td>{{ r.title }}</td>
+        <td>
+          <select class="btob" style="width:auto">
+            {% for st in ['未申請', '申請済み', '差戻し', '承認済み'] %}
+              <option {{ 'selected' if r.btob_status == st }}>{{ st }}</option>
+            {% endfor %}
+          </select>
+        </td>
+        <td class="hint">{{ r.created_at }}</td>
+        <td style="white-space:nowrap">
+          {% if r.has_file %}<a class="btn small" href="{{ url_for('open_file', row_id=r.id) }}" target="_blank">PDF</a>{% endif %}
+          <button class="btn small del" title="この履歴を削除">削除</button>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p class="hint">BtoB申請の状態は、自動申請を実装するまでは手動で切り替えて管理できます。</p>
+  {% else %}
+  <div class="empty">履歴はまだありません</div>
+  {% endif %}
+</div>
+{% endblock %}
+
+{% block script %}
+<script>
+document.querySelectorAll('select.btob').forEach(sel => sel.onchange = () =>
+  fetch(`/api/history/${sel.closest('tr').dataset.id}/btob`, {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({status: sel.value})}));
+document.querySelectorAll('button.del').forEach(btn => btn.onclick = async () => {
+  if (!confirm('この履歴を削除しますか？(PDFファイルは削除されません)')) return;
+  const tr = btn.closest('tr');
+  await fetch(`/api/history/${tr.dataset.id}/delete`, {method: 'POST'});
+  tr.remove();
+});
+</script>
+{% endblock %}

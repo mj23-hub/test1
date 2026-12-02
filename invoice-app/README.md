@@ -1,16 +1,33 @@
-# 請求書申請アプリ（Step1: Azure 請求書ダウンロード）
+# 請求書申請アプリ
 
-## セットアップ（Windows・初回のみ）
-1. Python 3.10 以上をインストール（https://www.python.org/ 、「Add python.exe to PATH」にチェック）
-2. PowerShell でこのフォルダに移動し実行:
-   ```
-   pip install -r requirements.txt
-   ```
+各クラウドサービスの請求書を取得し、BtoBプラットフォームへの申請を管理する、Windows PC用のローカルアプリです。
 
-## 実行
+## 起動
+1. Python 3.10 以上をインストール（「Add python.exe to PATH」にチェック）
+2. `start.bat` をダブルクリック
+3. ブラウザで http://127.0.0.1:8765 が開きます（このPCからのみアクセス可能）
+
+終了するときは、黒いウィンドウを閉じます。
+
+## 画面
+- **実行**：利用月とサービスを選んで実行。進捗とログを表示
+- **履歴**：取得結果、金額、申請タイトル、BtoB申請の状態、PDF
+- **設定**：各サービスのURL・ID・パスワード、Azureのテナント、申請タイトルの形式
+
+## 対応状況
+| 機能 | 状態 |
+|---|---|
+| Azure 請求書取得 | 対応（API） |
+| Claude / ChatGPT / Backlog / Adobe 請求書取得 | 未対応 |
+| BtoBプラットフォーム自動申請 | 未対応（履歴画面で状態を手動管理） |
+
+## データの保存先
+- 設定：`data\settings.json`
+- 履歴：`data\history.db`
+- パスワード：Windows 資格情報マネージャー（ファイルには保存しません）
+- PDF：`downloads\<サービス>\`
+
+## コマンドで実行する場合（Azureのみ）
 ```
-python azure_invoice.py --list          # まず一覧だけ確認
-python azure_invoice.py --month 2026-10 # 2026年10月利用分(11月発行)をダウンロード
+python azure_invoice.py --month 2026-10 --tenant <テナントID> --list
 ```
-- 初回はブラウザが開くので Azure にログイン（以降はキャッシュされます）
-- PDF は `downloads\azure\` に保存されます
