@@ -129,6 +129,19 @@ def default_profile_dir():
     return os.path.join(base, "ChatworkExporter", "edge-profile")
 
 
+def launch_browser(pw, profile_dir, headless=False):
+    """PC に入っている Edge（なければ Chrome）を起動する"""
+    errors = []
+    for channel in ("msedge", "chrome"):
+        try:
+            return pw.chromium.launch_persistent_context(
+                profile_dir, channel=channel, headless=headless, no_viewport=True)
+        except Exception as e:
+            errors.append(f"{channel}: {str(e).splitlines()[0]}")
+    raise RuntimeError("Microsoft Edge を起動できませんでした。\n"
+                       "Edge が開いたまま固まっている場合は閉じてから再実行してください。\n\n" + "\n".join(errors))
+
+
 class BrowserCollector:
     """Edge でチャットワークを開き、過去ログを遡りながら通信内容を収集する。"""
 
@@ -136,7 +149,6 @@ class BrowserCollector:
         self.log = log
         self.stop_event = stop_event
         self.profile_dir = profile_dir or default_profile_dir()
-        self.headless = False  # テスト用
         self._pending = []
         self.contacts = {}  # aid -> name（通信内容から拾えた場合）
         self.current_room = None
@@ -150,19 +162,10 @@ class BrowserCollector:
         try:
             from playwright.sync_api import sync_playwright
         except ImportError:
-            raise RuntimeError("playwright がインストールされていません。setup.bat を実行してください。")
+            raise RuntimeError("playwright が見つかりません。")
         os.makedirs(self.profile_dir, exist_ok=True)
         self.pw = sync_playwright().start()
-        try:
-            self.ctx = self.pw.chromium.launch_persistent_context(
-                self.profile_dir, channel="msedge", headless=False, no_viewport=True)
-        except Exception:
-            try:
-                self.ctx = self.pw.chromium.launch_persistent_context(
-                    self.profile_dir, channel="chrome", headless=False, no_viewport=True)
-            except Exception:
-                self.ctx = self.pw.chromium.launch_persistent_context(
-                    self.profile_dir, headless=self.headless, no_viewport=True)
+        self.ctx = launch_browser(self.pw, self.profile_dir)
         self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
         self.page.on("response", self._on_response)
         self.page.goto("https://www.chatwork.com/")
@@ -404,7 +407,7 @@ def write_excel(path, rooms_data, log=print):
 # ----------------------------------------------------------------------------
 # 全体の流れ
 # ----------------------------------------------------------------------------
-def export(token, rooms, out_path, mode="api", clean=True, log=print, progress=None, stop_event=None):
+def export(token, rooms, out_path, mode="browser", clean=True, log=print, progress=None, stop_event=None):
     """rooms: [{"room_id", "name"}], mode: "api" or "browser" """
     api = ChatworkAPI(token, log=log, stop_event=stop_event)
     browser = None

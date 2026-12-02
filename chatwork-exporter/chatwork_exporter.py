@@ -85,13 +85,10 @@ class App(tk.Tk):
         self.tree.bind("<Button-1>", self._on_click)
         self.tree.bind("<space>", self._on_space)
 
-        f3 = ttk.LabelFrame(self, text="③ 取得方法と出力先")
+        f3 = ttk.LabelFrame(self, text="③ 出力先")
         f3.pack(fill="x", **pad)
-        self.mode_var = tk.StringVar(value=self.cfg.get("mode", "browser"))
-        ttk.Radiobutton(f3, text="全履歴（Edge が開くのでログイン → 自動で過去ログを遡って取得。時間がかかります）",
-                        variable=self.mode_var, value="browser").pack(anchor="w", padx=6)
-        ttk.Radiobutton(f3, text="かんたん（API のみ。各チャット最新100件まで。すぐ終わります）",
-                        variable=self.mode_var, value="api").pack(anchor="w", padx=6)
+        ttk.Label(f3, text="開始すると Edge が開きます。ログイン後、各チャットの過去ログを自動で最後まで遡って取得します（件数が多いと時間がかかります）。",
+                  wraplength=820, foreground="#555").pack(anchor="w", padx=6, pady=(4, 0))
         self.clean_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(f3, text="[To:] [info] などのタグを読みやすく整形する", variable=self.clean_var).pack(anchor="w", padx=6)
         of = ttk.Frame(f3)
@@ -205,7 +202,6 @@ class App(tk.Tk):
         self.btn_stop.configure(state="normal" if busy else "disabled")
 
     def _save_settings(self):
-        self.cfg["mode"] = self.mode_var.get()
         if self.save_token_var.get():
             self.cfg["token"] = self.token_var.get().strip()
         else:
@@ -252,13 +248,11 @@ class App(tk.Tk):
         if not out:
             messagebox.showwarning(APP_NAME, "保存先を指定してください。")
             return
-        mode = self.mode_var.get()
-        if mode == "browser":
-            if not messagebox.askokcancel(APP_NAME,
-                    "Microsoft Edge が自動で開きます。\n"
-                    "チャットワークにログインしていない場合はログインしてください。\n\n"
-                    "取得中は Edge を操作したり閉じたりしないでください。"):
-                return
+        if not messagebox.askokcancel(APP_NAME,
+                "Microsoft Edge が自動で開きます。\n"
+                "チャットワークにログインしていない場合はログインしてください。\n\n"
+                "取得中は Edge を操作したり閉じたりしないでください。"):
+            return
         self._save_settings()
         self.stop_event.clear()
         self._set_busy(True)
@@ -266,7 +260,7 @@ class App(tk.Tk):
 
         def run():
             try:
-                res = cw_core.export(token, targets, out, mode=mode, clean=self.clean_var.get(),
+                res = cw_core.export(token, targets, out, mode="browser", clean=self.clean_var.get(),
                                      log=self.log, stop_event=self.stop_event,
                                      progress=lambda i, t: self.q.put(("progress", (i, t))))
                 self.q.put(("done", out if res else None))
@@ -284,5 +278,34 @@ class App(tk.Tk):
         self.log("中止を受け付けました…")
 
 
+def selftest(out_dir):
+    """配布用 exe の動作確認（Edge 起動・Excel 出力）。結果を selftest.txt に書く。"""
+    import traceback
+    from playwright.sync_api import sync_playwright
+    report = os.path.join(out_dir, "selftest.txt")
+    try:
+        prof = os.path.join(out_dir, "selftest-profile")
+        with sync_playwright() as pw:
+            ctx = cw_core.launch_browser(pw, prof, headless=True)
+            page = ctx.new_page()
+            page.set_content("<p id=x>ok</p>")
+            assert page.inner_text("#x") == "ok"
+            ctx.close()
+        cw_core.write_excel(os.path.join(out_dir, "selftest.xlsx"),
+                            [{"room_id": "1", "name": "テスト", "messages": [
+                                {"id": "1", "time": 1764660000, "aid": "1", "name": "太郎", "body": "こんにちは"}]}],
+                            log=lambda m: None)
+        with open(report, "w", encoding="utf-8") as f:
+            f.write("OK")
+        return 0
+    except Exception:
+        with open(report, "w", encoding="utf-8") as f:
+            f.write(traceback.format_exc())
+        return 1
+
+
 if __name__ == "__main__":
+    import sys
+    if len(sys.argv) >= 3 and sys.argv[1] == "--selftest":
+        sys.exit(selftest(sys.argv[2]))
     App().mainloop()
