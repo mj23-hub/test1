@@ -4,102 +4,16 @@ import json
 import os
 import re
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from datetime import datetime
-
-API_BASE = "https://api.chatwork.com/v2"
-
 
 class StopRequested(Exception):
     pass
 
 
 # ----------------------------------------------------------------------------
-# Chatwork API
-# ----------------------------------------------------------------------------
-class ChatworkAPI:
-    def __init__(self, token, log=print, stop_event=None):
-        self.token = token.strip()
-        self.log = log
-        self.stop_event = stop_event
-
-    def _check_stop(self):
-        if self.stop_event is not None and self.stop_event.is_set():
-            raise StopRequested()
-
-    def get(self, path, params=None):
-        url = API_BASE + path
-        if params:
-            url += "?" + urllib.parse.urlencode(params)
-        for attempt in range(6):
-            self._check_stop()
-            req = urllib.request.Request(url, headers={"X-ChatWorkToken": self.token})
-            try:
-                with urllib.request.urlopen(req, timeout=30) as res:
-                    if res.status == 204:
-                        return []
-                    data = res.read().decode("utf-8")
-                    return json.loads(data) if data.strip() else []
-            except urllib.error.HTTPError as e:
-                if e.code == 429:
-                    reset = e.headers.get("x-ratelimit-reset")
-                    wait = 60
-                    if reset and reset.isdigit():
-                        wait = max(5, int(reset) - int(time.time()) + 2)
-                    self.log(f"  API の回数制限に達しました。{wait} 秒待機します…")
-                    self._sleep(wait)
-                    continue
-                if e.code == 401:
-                    raise RuntimeError("API トークンが無効です（401）。トークンを確認してください。")
-                if e.code in (403, 404):
-                    return None
-                if attempt < 5 and e.code >= 500:
-                    self._sleep(3 * (attempt + 1))
-                    continue
-                raise RuntimeError(f"API エラー {e.code}: {path}")
-            except urllib.error.URLError as e:
-                if attempt < 5:
-                    self._sleep(3 * (attempt + 1))
-                    continue
-                raise RuntimeError(f"通信エラー: {e.reason}")
-        raise RuntimeError(f"API 呼び出しに失敗しました: {path}")
-
-    def _sleep(self, sec):
-        end = time.time() + sec
-        while time.time() < end:
-            self._check_stop()
-            time.sleep(0.5)
-
-    def me(self):
-        return self.get("/me")
-
-    def rooms(self):
-        return self.get("/rooms") or []
-
-    def members(self, room_id):
-        res = self.get(f"/rooms/{room_id}/members") or []
-        return {str(m["account_id"]): m.get("name", "") for m in res}
-
-    def messages(self, room_id):
-        """API で取得できるメッセージ（仕様上、最新 100 件まで）"""
-        res = self.get(f"/rooms/{room_id}/messages", {"force": 1}) or []
-        out = []
-        for m in res:
-            acc = m.get("account") or {}
-            out.append({
-                "id": str(m.get("message_id")),
-                "time": int(m.get("send_time") or 0),
-                "aid": str(acc.get("account_id", "")),
-                "name": acc.get("name", ""),
-                "body": m.get("body", ""),
-            })
-        return out
-
-
-# ----------------------------------------------------------------------------
-# ブラウザ経由での全履歴取得（Microsoft Edge を Playwright で操作）
+# ブラウザ（Microsoft Edge を Playwright で操作）
+# API トークンは使わず、ログイン済みの画面が行う通信内容を読み取る
 # ----------------------------------------------------------------------------
 SCROLL_JS = r"""
 () => {
@@ -123,6 +37,48 @@ SCROLL_JS = r"""
 }
 """
 
+# 左側のチャット一覧から、ルームIDと名前を拾う（スクロールしながら）
+ROOMLIST_JS = r"""
+(step) => {
+  const found = {};
+  const add = (rid, name) => {
+    if (!rid || !/^\d+$/.test(rid)) return;
+    name = ((name || '').split('\n').map(x => x.trim()).filter(Boolean)[0] || '').replace(/\s+/g, ' ');
+    if (!(rid in found) || (name && name.length < 200 && name.length > found[rid].length)) found[rid] = name;
+  };
+  // aria-label/title が無ければ、要素内の文字のうち数字だけ（未読数など）を除いた一番長いもの
+  const nameOf = (el) => {
+    const a = el.getAttribute('aria-label') || el.getAttribute('title');
+    if (a) return a;
+    let best = '';
+    const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    while (w.nextNode()) {
+      const t = w.currentNode.nodeValue.trim();
+      if (t && !/^[\d+,.]+$/.test(t) && t.length > best.length) best = t;
+    }
+    return best;
+  };
+  document.querySelectorAll('[data-rid]').forEach(el => add(el.getAttribute('data-rid'), nameOf(el)));
+  document.querySelectorAll('a[href*="#!rid"]').forEach(el => {
+    const m = el.getAttribute('href').match(/#!rid(\d+)/); if (m) add(m[1], nameOf(el));
+  });
+  // 一覧の入れ物を探してスクロール（表示中のものしか描画されない場合に備える）
+  let box = null, best = 0;
+  for (const el of document.querySelectorAll('div,ul,section')) {
+    const s = getComputedStyle(el);
+    if (!/(auto|scroll)/.test(s.overflowY) || el.scrollHeight <= el.clientHeight + 10) continue;
+    const n = el.querySelectorAll('[data-rid],a[href*="#!rid"]').length;
+    if (n > best) { best = n; box = el; }
+  }
+  let more = false;
+  if (box) {
+    if (step === 0) box.scrollTop = 0;
+    else { const before = box.scrollTop; box.scrollTop += box.clientHeight * 0.8; more = box.scrollTop > before; }
+  }
+  return {found, more};
+}
+"""
+
 
 def default_profile_dir():
     base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
@@ -142,69 +98,88 @@ def launch_browser(pw, profile_dir, headless=False):
                        "Edge が開いたまま固まっている場合は閉じてから再実行してください。\n\n" + "\n".join(errors))
 
 
-class BrowserCollector:
-    """Edge でチャットワークを開き、過去ログを遡りながら通信内容を収集する。"""
+def _first(d, *keys):
+    for k in keys:
+        v = d.get(k)
+        if v not in (None, ""):
+            return v
+    return None
 
-    def __init__(self, log=print, stop_event=None, profile_dir=None):
+
+class BrowserCollector:
+    """Edge でチャットワークを開き、通信内容からチャット一覧・メンバー名・過去ログを集める。"""
+
+    def __init__(self, log=print, stop_event=None, profile_dir=None, base_url="https://www.chatwork.com/"):
         self.log = log
         self.stop_event = stop_event
         self.profile_dir = profile_dir or default_profile_dir()
+        self.base_url = base_url
         self._pending = []
-        self.contacts = {}  # aid -> name（通信内容から拾えた場合）
+        self.contacts = {}   # aid -> 名前
+        self.room_dat = {}   # rid -> 通信で得たルーム情報
+        self.myid = None
         self.current_room = None
-        self.buffers = {}  # room_id -> {chat_id: item}
+        self.buffers = {}    # rid -> {chat_id: item}
+        self.pw = self.ctx = self.page = None
 
     def _check_stop(self):
         if self.stop_event is not None and self.stop_event.is_set():
             raise StopRequested()
 
+    # ---------- 起動・終了 ----------
     def start(self):
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            raise RuntimeError("playwright が見つかりません。")
+        from playwright.sync_api import sync_playwright
         os.makedirs(self.profile_dir, exist_ok=True)
         self.pw = sync_playwright().start()
         self.ctx = launch_browser(self.pw, self.profile_dir)
         self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
         self.page.on("response", self._on_response)
-        self.page.goto("https://www.chatwork.com/")
+        self.page.goto(self.base_url)
+
+    def is_alive(self):
+        try:
+            return self.page is not None and not self.page.is_closed()
+        except Exception:
+            return False
 
     def close(self):
-        try:
-            self.ctx.close()
-        except Exception:
-            pass
-        try:
-            self.pw.stop()
-        except Exception:
-            pass
+        for fn in (lambda: self.ctx.close(), lambda: self.pw.stop()):
+            try:
+                fn()
+            except Exception:
+                pass
+        self.pw = self.ctx = self.page = None
 
-    def _on_response(self, response):
-        # ハンドラ内では重い処理をせず、後でまとめて処理する
-        try:
-            url = response.url
-            if "chatwork.com" in url and "gateway" in url:
-                self._pending.append(response)
-        except Exception:
-            pass
-
-    def wait_login(self, timeout=600):
-        self.log("ブラウザでチャットワークにログインしてください（ログイン済みなら自動で進みます）")
+    def wait_login(self, timeout=900):
+        self.log("Edge でチャットワークにログインしてください（ログイン済みなら自動で進みます）")
         end = time.time() + timeout
         while time.time() < end:
             self._check_stop()
+            if not self.is_alive():
+                raise RuntimeError("Edge が閉じられました。")
             try:
                 url = self.page.url
-                if url.startswith("https://www.chatwork.com/") and "#!rid" in url:
-                    self.page.wait_for_timeout(3000)
+                if url.startswith(self.base_url) and "#!rid" in url:
+                    self.page.wait_for_timeout(4000)
                     self._process_pending()
                     self.log("ログインを確認しました。")
                     return
+            except StopRequested:
+                raise
             except Exception:
                 pass
             self.page.wait_for_timeout(1000)
         raise RuntimeError("ログインが確認できませんでした（タイムアウト）。")
+
+    # ---------- 通信内容の収集 ----------
+    def _on_response(self, response):
+        # ハンドラ内では重い処理をせず、後でまとめて処理する
+        try:
+            url = response.url
+            if url.startswith(self.base_url) and "gateway" in url:
+                self._pending.append(response)
+        except Exception:
+            pass
 
     def _process_pending(self):
         pending, self._pending = self._pending, []
@@ -212,10 +187,11 @@ class BrowserCollector:
         for res in pending:
             try:
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(res.url).query)
-                text = res.text()
-                data = json.loads(text)
+                data = json.loads(res.text())
             except Exception:
                 continue
+            if not self.myid and qs.get("myid"):
+                self.myid = qs["myid"][0]
             rid = (qs.get("room_id") or [None])[0]
             if rid is None and self.current_room is not None:
                 rid = self.current_room
@@ -236,8 +212,14 @@ class BrowserCollector:
                             buf[cid] = c
                 elif k == "contact_dat" and isinstance(v, dict):
                     for aid, info in v.items():
-                        if isinstance(info, dict) and info.get("name"):
-                            self.contacts[str(aid)] = info["name"]
+                        if isinstance(info, dict):
+                            name = _first(info, "name", "nm", "n")
+                            if name:
+                                self.contacts[str(aid)] = str(name)
+                elif k == "room_dat" and isinstance(v, dict):
+                    for r, info in v.items():
+                        if str(r).isdigit() and isinstance(info, dict):
+                            self.room_dat.setdefault(str(r), {}).update(info)
                 elif isinstance(v, (dict, list)):
                     added += self._walk(v, rid)
         elif isinstance(obj, list):
@@ -245,17 +227,68 @@ class BrowserCollector:
                 added += self._walk(v, rid)
         return added
 
+    # ---------- チャット一覧 ----------
+    def list_rooms(self):
+        self._process_pending()
+        rooms = {}
+        for rid, info in self.room_dat.items():
+            name = _first(info, "n", "name", "room_name")
+            members = info.get("m") if isinstance(info.get("m"), dict) else {}
+            others = [a for a in members if str(a) != str(self.myid)]
+            if name:
+                kind = "グループ"
+            elif members and not others:
+                name, kind = "マイチャット", "マイチャット"
+            elif len(others) == 1:
+                name, kind = self.contacts.get(str(others[0]), f"ID:{others[0]}"), "個人"
+            else:
+                kind = ""
+            rooms[rid] = {"room_id": rid, "name": str(name or ""), "type": kind}
+
+        # 画面の一覧からも拾う（通信内容から取れなかった分の補完）
+        dom = {}
+        try:
+            for step in range(300):
+                self._check_stop()
+                res = self.page.evaluate(ROOMLIST_JS, step)
+                for rid, name in (res.get("found") or {}).items():
+                    if name or rid not in dom:
+                        dom[rid] = name
+                if step > 0 and not res.get("more"):
+                    break
+                self.page.wait_for_timeout(250)
+            self.page.evaluate(ROOMLIST_JS, 0)
+        except StopRequested:
+            raise
+        except Exception as e:
+            self.log(f"  （画面の一覧の読み取りに失敗: {e}）")
+        for rid, name in dom.items():
+            name = (name or "").split("\n")[0].strip()
+            if rid not in rooms:
+                rooms[rid] = {"room_id": rid, "name": name, "type": ""}
+            elif not rooms[rid]["name"]:
+                rooms[rid]["name"] = name
+        for r in rooms.values():
+            if not r["name"]:
+                r["name"] = f"ルーム{r['room_id']}"
+        self.log(f"チャット {len(rooms)} 件を見つけました"
+                 f"（通信から {len(self.room_dat)} 件 / 画面から {len(dom)} 件）。")
+        return sorted(rooms.values(), key=lambda r: (r["type"] != "マイチャット", r["name"]))
+
+    # ---------- 過去ログ ----------
     def collect_room(self, room_id, idle_rounds=5, max_rounds=5000, on_progress=None):
         rid = str(room_id)
         self.current_room = rid
         self.buffers.setdefault(rid, {})
-        self.page.goto(f"https://www.chatwork.com/#!rid{rid}")
+        self.page.goto(f"{self.base_url}#!rid{rid}")
         self.page.wait_for_timeout(2500)
         self._process_pending()
         idle = 0
         last_height = None
         for i in range(max_rounds):
             self._check_stop()
+            if not self.is_alive():
+                raise RuntimeError("Edge が閉じられました。")
             try:
                 height = self.page.evaluate(SCROLL_JS)
             except Exception:
@@ -276,10 +309,10 @@ class BrowserCollector:
         for c in self.buffers[rid].values():
             out.append({
                 "id": str(c.get("id")),
-                "time": int(c.get("tm") or c.get("send_time") or 0),
-                "aid": str(c.get("aid", "")),
+                "time": int(_first(c, "tm", "send_time") or 0),
+                "aid": str(_first(c, "aid", "account_id") or ""),
                 "name": "",
-                "body": c.get("msg", c.get("body", "")) or "",
+                "body": str(_first(c, "msg", "body") or ""),
             })
         return out
 
@@ -405,59 +438,36 @@ def write_excel(path, rooms_data, log=print):
 
 
 # ----------------------------------------------------------------------------
-# 全体の流れ
+# 全体の流れ（ログイン済みの BrowserCollector を使う）
 # ----------------------------------------------------------------------------
-def export(token, rooms, out_path, mode="browser", clean=True, log=print, progress=None, stop_event=None):
-    """rooms: [{"room_id", "name"}], mode: "api" or "browser" """
-    api = ChatworkAPI(token, log=log, stop_event=stop_event)
-    browser = None
+def export(collector, rooms, out_path, clean=True, log=print, progress=None, stop_event=None):
+    """rooms: [{"room_id", "name"}]"""
     results = []
     try:
-        if mode == "browser":
-            browser = BrowserCollector(log=log, stop_event=stop_event)
-            browser.start()
-            browser.wait_login()
         total = len(rooms)
         for i, room in enumerate(rooms, 1):
             if stop_event is not None and stop_event.is_set():
                 raise StopRequested()
             rid = str(room["room_id"])
             log(f"[{i}/{total}] {room['name']}")
-            names = api.members(rid) or {}
-            msgs = {}
-            note = ""
-            for m in api.messages(rid):
-                msgs[m["id"]] = m
-                if m["aid"] and m["name"]:
-                    names.setdefault(m["aid"], m["name"])
-            if browser is not None:
-                got = browser.collect_room(
-                    rid, on_progress=lambda n: log(f"    …{n} 件読み込み中"))
-                if got:
-                    for m in got:
-                        if m["id"] not in msgs:
-                            msgs[m["id"]] = m
-                    log(f"    ブラウザから {len(got)} 件取得")
-                else:
-                    note = "ブラウザから取得できず、API の最新100件のみ"
-                    log("    ⚠ ブラウザから取得できませんでした。API の最新100件のみ出力します。")
-                names = {**browser.contacts, **names}
-            elif len(msgs) >= 100:
-                note = "API の仕様上、最新100件のみ"
+            got = collector.collect_room(rid, on_progress=lambda n: log(f"    …{n} 件読み込み中"))
+            names = collector.contacts
+            note = "" if got else "取得できませんでした（0件）"
             out = []
-            for m in msgs.values():
-                name = m["name"] or names.get(m["aid"], "") or (f"ID:{m['aid']}" if m["aid"] else "")
+            for m in got:
+                name = names.get(m["aid"], "") or (f"ID:{m['aid']}" if m["aid"] else "")
                 body = clean_body(m["body"], names) if clean else m["body"]
                 out.append({**m, "name": name, "body": body})
-            log(f"    → {len(out)} 件")
+            log(f"    → {len(out)} 件" + ("" if got else "  ⚠ 取得できませんでした"))
             results.append({"room_id": rid, "name": room["name"], "messages": out, "note": note})
             if progress:
                 progress(i, total)
     except StopRequested:
         log("中止しました。ここまでの分を保存します。")
-    finally:
-        if browser is not None:
-            browser.close()
+    except Exception as e:
+        if not results:
+            raise
+        log(f"エラーのため中断しました（{e}）。ここまでの分を保存します。")
     if results:
         write_excel(out_path, results, log=log)
     return results

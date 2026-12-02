@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 """チャットワーク → Excel エクスポーター（GUI）"""
-import json
 import os
 import queue
 import threading
@@ -11,25 +10,6 @@ from tkinter import filedialog, messagebox, ttk
 import cw_core
 
 APP_NAME = "Chatwork → Excel エクスポーター"
-CONFIG_PATH = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"),
-                           "ChatworkExporter", "config.json")
-ROOM_TYPE = {"my": "マイチャット", "direct": "個人", "group": "グループ"}
-
-
-def load_config():
-    try:
-        with open(CONFIG_PATH, encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
-
-
-def save_config(cfg):
-    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-
-
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -41,22 +21,20 @@ class App(tk.Tk):
         self.worker = None
         self.rooms = []
         self.checked = set()
-        self.cfg = load_config()
         self._build()
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(100, self._poll)
 
     # ---------------- 画面 ----------------
     def _build(self):
         pad = {"padx": 8, "pady": 4}
 
-        f1 = ttk.LabelFrame(self, text="① API トークン（チャットワーク → 個人設定 → API トークン）")
+        f1 = ttk.LabelFrame(self, text="① ログイン")
         f1.pack(fill="x", **pad)
-        self.token_var = tk.StringVar(value=self.cfg.get("token", ""))
-        ttk.Entry(f1, textvariable=self.token_var, show="●", width=60).pack(side="left", padx=6, pady=6, fill="x", expand=True)
-        self.save_token_var = tk.BooleanVar(value=bool(self.cfg.get("token")))
-        ttk.Checkbutton(f1, text="このPCに保存", variable=self.save_token_var).pack(side="left", padx=4)
-        self.btn_rooms = ttk.Button(f1, text="チャット一覧を取得", command=self.load_rooms)
-        self.btn_rooms.pack(side="left", padx=6)
+        self.btn_rooms = ttk.Button(f1, text="Edge を開いてログイン → チャット一覧を取得", command=self.load_rooms)
+        self.btn_rooms.pack(side="left", padx=6, pady=6)
+        ttk.Label(f1, text="開いた Edge でチャットワークにログインしてください（2回目からは自動）。",
+                  foreground="#555").pack(side="left", padx=6)
 
         f2 = ttk.LabelFrame(self, text="② 出力するチャットを選択（行をクリックで ☑/☐ 切替）")
         f2.pack(fill="both", expand=True, **pad)
@@ -68,6 +46,10 @@ class App(tk.Tk):
         self.filter_var = tk.StringVar()
         self.filter_var.trace_add("write", lambda *a: self._refresh_tree())
         ttk.Entry(bar, textvariable=self.filter_var, width=24).pack(side="left")
+        ttk.Label(bar, text="ルームID/URLで追加:").pack(side="left", padx=(16, 2))
+        self.add_var = tk.StringVar()
+        ttk.Entry(bar, textvariable=self.add_var, width=16).pack(side="left")
+        ttk.Button(bar, text="追加", command=self._add_room).pack(side="left", padx=2)
         self.count_label = ttk.Label(bar, text="")
         self.count_label.pack(side="right", padx=8)
 
@@ -126,7 +108,7 @@ class App(tk.Tk):
                 continue
             rid = str(r["room_id"])
             mark = "☑" if rid in self.checked else "☐"
-            self.tree.insert("", "end", iid=rid, values=(mark, r["name"], ROOM_TYPE.get(r.get("type"), r.get("type", "")), rid))
+            self.tree.insert("", "end", iid=rid, values=(mark, r["name"], r.get("type", ""), rid))
         self.count_label.config(text=f"{len(self.checked)} / {len(self.rooms)} 件選択")
 
     def _toggle(self, iid):
@@ -155,6 +137,19 @@ class App(tk.Tk):
             self.checked -= visible
         self._refresh_tree()
 
+    def _add_room(self):
+        import re
+        m = re.search(r"(\d{3,})", self.add_var.get())
+        if not m:
+            messagebox.showwarning(APP_NAME, "ルームID（URL の rid の後ろの数字）を入力してください。")
+            return
+        rid = m.group(1)
+        if all(str(r["room_id"]) != rid for r in self.rooms):
+            self.rooms.append({"room_id": rid, "name": f"ルーム{rid}", "type": "手動追加"})
+        self.checked.add(rid)
+        self.add_var.set("")
+        self._refresh_tree()
+
     def _choose_out(self):
         p = filedialog.asksaveasfilename(defaultextension=".xlsx", filetypes=[("Excel ファイル", "*.xlsx")],
                                          initialfile=os.path.basename(self.out_var.get()))
@@ -175,8 +170,10 @@ class App(tk.Tk):
                     self.log_text.see("end")
                     self.log_text.configure(state="disabled")
                 elif kind == "rooms":
-                    self.rooms = val
-                    self.checked = {str(r["room_id"]) for r in val}
+                    manual = [r for r in self.rooms if r.get("type") == "手動追加"
+                              and all(str(r["room_id"]) != str(v["room_id"]) for v in val)]
+                    self.rooms = val + manual
+                    self.checked = {str(r["room_id"]) for r in self.rooms}
                     self._refresh_tree()
                 elif kind == "progress":
                     i, total = val
@@ -201,81 +198,94 @@ class App(tk.Tk):
         self.btn_rooms.configure(state="disabled" if busy else "normal")
         self.btn_stop.configure(state="normal" if busy else "disabled")
 
-    def _save_settings(self):
-        if self.save_token_var.get():
-            self.cfg["token"] = self.token_var.get().strip()
-        else:
-            self.cfg.pop("token", None)
-        try:
-            save_config(self.cfg)
-        except Exception:
-            pass
+    # Playwright は起動したスレッドからしか操作できないため、Edge 専用スレッドに仕事を渡す
+    def _ensure_worker(self):
+        if self.worker is None or not self.worker.is_alive():
+            self.jobs = queue.Queue()
+            self.worker = threading.Thread(target=self._browser_loop, daemon=True)
+            self.worker.start()
+
+    def _browser_loop(self):
+        collector = None
+        while True:
+            job = self.jobs.get()
+            if job is None:
+                break
+            try:
+                if collector is None or not collector.is_alive():
+                    if collector is not None:
+                        collector.close()
+                    collector = cw_core.BrowserCollector(log=self.log, stop_event=self.stop_event)
+                    self.log("Edge を起動しています…")
+                    collector.start()
+                if not getattr(collector, "logged_in", False):
+                    collector.wait_login()
+                    collector.logged_in = True
+                job(collector)
+            except cw_core.StopRequested:
+                self.log("中止しました。")
+                self.q.put(("done", None))
+            except PermissionError:
+                self.q.put(("error", "保存できませんでした。同名の Excel ファイルを開いていたら閉じてください。"))
+            except Exception as e:
+                self.log(f"エラー: {e}")
+                self.q.put(("error", str(e)))
+        if collector is not None:
+            collector.close()
 
     def load_rooms(self):
-        token = self.token_var.get().strip()
-        if not token:
-            messagebox.showwarning(APP_NAME, "API トークンを入力してください。")
-            return
-        self._save_settings()
+        self.stop_event.clear()
         self._set_busy(True)
+        self._ensure_worker()
 
-        def run():
-            try:
-                api = cw_core.ChatworkAPI(token, log=self.log)
-                me = api.me()
-                self.log(f"ログインユーザー: {me.get('name')}")
-                rooms = api.rooms()
-                rooms.sort(key=lambda r: (r.get("type") != "my", r.get("name", "")))
-                self.log(f"チャット {len(rooms)} 件を取得しました。")
-                self.q.put(("rooms", rooms))
-                self.q.put(("done", None))
-            except Exception as e:
-                self.q.put(("error", str(e)))
+        def job(collector):
+            rooms = collector.list_rooms()
+            self.q.put(("rooms", rooms))
+            self.q.put(("done", None))
+            if not rooms:
+                self.q.put(("error", "チャット一覧が見つかりませんでした。\n"
+                                     "チャットの URL（…#!rid数字）の数字を「ルームID/URLで追加」に入れれば個別に取得できます。"))
 
-        threading.Thread(target=run, daemon=True).start()
+        self.jobs.put(job)
 
     def start(self):
-        token = self.token_var.get().strip()
-        if not token:
-            messagebox.showwarning(APP_NAME, "API トークンを入力してください。")
-            return
         targets = [{"room_id": str(r["room_id"]), "name": r["name"]}
                    for r in self.rooms if str(r["room_id"]) in self.checked]
         if not targets:
-            messagebox.showwarning(APP_NAME, "出力するチャットを選択してください。")
+            messagebox.showwarning(APP_NAME, "出力するチャットを選択してください。\n（先に ① でチャット一覧を取得してください）")
             return
         out = self.out_var.get().strip()
         if not out:
             messagebox.showwarning(APP_NAME, "保存先を指定してください。")
             return
         if not messagebox.askokcancel(APP_NAME,
-                "Microsoft Edge が自動で開きます。\n"
-                "チャットワークにログインしていない場合はログインしてください。\n\n"
+                f"{len(targets)} 件のチャットを取得します。\n\n"
                 "取得中は Edge を操作したり閉じたりしないでください。"):
             return
-        self._save_settings()
         self.stop_event.clear()
         self._set_busy(True)
         self.pb.configure(maximum=len(targets), value=0)
+        self._ensure_worker()
+        clean = self.clean_var.get()
 
-        def run():
-            try:
-                res = cw_core.export(token, targets, out, mode="browser", clean=self.clean_var.get(),
-                                     log=self.log, stop_event=self.stop_event,
-                                     progress=lambda i, t: self.q.put(("progress", (i, t))))
-                self.q.put(("done", out if res else None))
-            except PermissionError:
-                self.q.put(("error", "保存できませんでした。同名の Excel ファイルを開いていたら閉じてください。"))
-            except Exception as e:
-                self.log(f"エラー: {e}")
-                self.q.put(("error", str(e)))
+        def job(collector):
+            res = cw_core.export(collector, targets, out, clean=clean, log=self.log,
+                                 stop_event=self.stop_event,
+                                 progress=lambda i, t: self.q.put(("progress", (i, t))))
+            self.q.put(("done", out if res else None))
 
-        self.worker = threading.Thread(target=run, daemon=True)
-        self.worker.start()
+        self.jobs.put(job)
 
     def stop(self):
         self.stop_event.set()
         self.log("中止を受け付けました…")
+
+    def on_close(self):
+        self.stop_event.set()
+        if self.worker is not None and self.worker.is_alive():
+            self.jobs.put(None)
+            self.worker.join(timeout=5)
+        self.destroy()
 
 
 def selftest(out_dir):
